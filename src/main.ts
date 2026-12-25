@@ -1,102 +1,177 @@
-// ECLive 入口：无窗口环境下的演示运行。
+// ECLive 入口。
 //
-// 第一阶段没有 GUI 适配器（不上 Electron，也还没定窗口库），
-// 所以这里用内存宿主跑一遍完整流程：加载作品 → 分页阅读 → 执行 Clife → 落到目标场景。
-// 真实窗口适配器接进来后，main 只换一行 host 的构造，其余不动。
+//   node src/main.ts                  → 无窗口演示（内存宿主，纯终端）
+//   node src/main.ts --gui            → 真实窗口（SDL2 + Canvas2D 排版），键盘交互
+//   node src/main.ts --gui --shot out → 无头验证：开真窗、渲染若干帧、存 PNG、自动退出
+//
+// 作品路径默认 examples/demo_story/story.ecl，可用 --story <path> 指定。
 
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 
+import { GuiHost } from './adapters/gui/gui-host.ts';
 import { MemoryHost } from './adapters/memory/memory-host.ts';
-import { tokenize } from './core/clife/lexer.ts';
-import { ClifeParser } from './core/clife/parser.ts';
-import { Compiler } from './core/clife/compiler.ts';
-import { ClifeVM } from './core/clife/vm.ts';
 import { Reader } from './core/reader/reader.ts';
+import { DEFAULT_SETTINGS, type ReaderSettings } from './core/types.ts';
 
-const STORY_PATH = 'examples/demo_story/story.ecl';
-const SCRIPT_PATH = 'examples/demo_story/script.clife';
+const DEFAULT_STORY = 'examples/demo_story/story.ecl';
 
-async function main(): Promise<void> {
-  const storySource = await readFile(STORY_PATH, 'utf8');
+type Args = {
+  readonly gui: boolean;
+  readonly shot: string | null;
+  readonly storyPath: string;
+};
+
+function parseArgs(argv: readonly string[]): Args {
+  let gui = false;
+  let shot: string | null = null;
+  let storyPath = DEFAULT_STORY;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--gui') {
+      gui = true;
+    } else if (arg === '--shot') {
+      shot = argv[i + 1] ?? 'out';
+      i += 1;
+    } else if (arg === '--story') {
+      storyPath = argv[i + 1] ?? DEFAULT_STORY;
+      i += 1;
+    }
+  }
+
+  return { gui, shot, storyPath };
+}
+
+async function runHeadlessDemo(storyPath: string): Promise<void> {
+  const storySource = await readFile(storyPath, 'utf8');
   const host = new MemoryHost();
-
-  // 资源是否真的存在，决定“加载”还是“警告”。这里把示例资源登记成存在。
   host.files.set('demo_bgm.ogg', '');
   host.files.set('demo_clip.mp4', '');
 
   const reader = new Reader(host);
   await reader.load(storySource);
 
-  console.log('=== 加载完成 ===');
-  console.log(`入口标签：${reader.getCurrentLabel()}`);
-  console.log(`标签总数：${reader.getStory().scenes.size}`);
-
-  const warnings = reader.getWarnings();
-  console.log(`警告数：${warnings.length}`);
-  for (const warning of warnings) {
+  console.log('=== 无窗口演示（内存宿主） ===');
+  console.log(`入口标签：${reader.getCurrentLabel()}，标签总数：${reader.getStory().scenes.size}`);
+  for (const warning of reader.getWarnings()) {
     console.log(`  警告：${warning.message}`);
   }
 
-  console.log('');
-  console.log('=== 逐页阅读 start 场景 ===');
   for (;;) {
     const frame = reader.currentFrame();
     console.log(`[${frame.label}] ${frame.footer}`);
     for (const line of frame.lines) {
       console.log(`  ${line}`);
     }
-    if (frame.choices.length > 0) {
-      console.log('  选项：');
-      for (const choice of frame.choices) {
-        console.log(`    ${choice}`);
-      }
+    for (const choice of frame.choices) {
+      console.log(`    ${choice}`);
     }
     if (!reader.nextPage()) {
       break;
     }
   }
+}
 
-  console.log('');
-  console.log('=== 执行 Clife 脚本 ===');
-  const scriptSource = await readFile(SCRIPT_PATH, 'utf8');
-  const program = new ClifeParser(tokenize(scriptSource)).parseProgram();
-  const code = new Compiler().compile(program);
+async function runGui(storyPath: string, shotDir: string | null): Promise<void> {
+  const storySource = await readFile(storyPath, 'utf8');
+  const settings: ReaderSettings = { ...DEFAULT_SETTINGS };
+  const host = new GuiHost(settings);
 
-  const vm = new ClifeVM();
-  const result = await vm.run(code, {
-    jump: async (label) => {
-      await reader.enter(label);
-    },
-    onMark: (name) => {
-      console.log(`  标记：${name}`);
-    },
-  });
+  await host.window.open('ECLive — demo_story');
 
-  console.log(`  执行步数：${result.steps}`);
-  console.log(`  变量：${JSON.stringify(result.variables)}`);
-  console.log(`  标记：${JSON.stringify(result.marks)}`);
-  console.log(`  跳转到：${result.jumpedTo ?? '(无)'}`);
+  const reader = new Reader(host);
+  await reader.load(storySource);
 
-  console.log('');
-  console.log('=== 落点场景 ===');
-  const landed = reader.currentFrame();
-  console.log(`[${landed.label}] ${landed.footer}`);
-  for (const line of landed.lines) {
-    console.log(`  ${line}`);
+  for (const warning of reader.getWarnings()) {
+    console.log(`  警告：${warning.message}`);
+  }
+  const viewport = host.window.viewport();
+  console.log(`窗口已打开：${viewport.width}x${viewport.height}`);
+  console.log(`入口标签：${reader.getCurrentLabel()}，页数：${reader.getPageCount()}`);
+
+  // 无头验证模式：渲染、截图、自动退出。
+  if (shotDir !== null) {
+    await mkdir(shotDir, { recursive: true });
+    await host.window.show(reader.currentFrame());
+    await host.window.savePng(`${shotDir}/01-start.png`);
+
+    while (reader.nextPage()) {
+      await host.window.show(reader.currentFrame());
+    }
+    await host.window.show(reader.currentFrame());
+    await host.window.savePng(`${shotDir}/02-start-choices.png`);
+
+    await reader.choose(0);
+    await host.window.show(reader.currentFrame());
+    await host.window.savePng(`${shotDir}/03-after-choice.png`);
+
+    // 用键盘事件走一遍，确认输入通路也是真的（不是直接调函数）。
+    host.window.pushEvent({ type: 'key', key: 'next' });
+    const event = await host.window.nextEvent();
+    if (event.type === 'key' && event.key === 'next') {
+      await reader.advance();
+    }
+    await host.window.show(reader.currentFrame());
+    await host.window.savePng(`${shotDir}/04-after-key.png`);
+
+    await host.window.close();
+    console.log(`已输出截图：${shotDir}/01-start.png … 04-after-key.png`);
+    return;
   }
 
-  console.log('');
-  reader.attachState(result.variables, result.marks);
+  // 交互阅读循环
+  await host.window.show(reader.currentFrame());
+  for (;;) {
+    const event = await host.window.nextEvent();
 
-  console.log('=== 存档 ===');
-  console.log(JSON.stringify(reader.saveProgress(), null, 2));
+    if (event.type === 'close') {
+      break;
+    }
+
+    if (event.type === 'select') {
+      if (reader.getChoices().length > event.index) {
+        await reader.choose(event.index);
+      }
+    } else if (event.key === 'quit') {
+      break;
+    } else if (event.key === 'next') {
+      if (reader.getChoices().length === 0) {
+        await reader.advance();
+      }
+    } else if (event.key === 'prev') {
+      reader.prevPage();
+    } else if (event.key === 'bookmark') {
+      reader.toggleBookmark();
+    } else if (event.key === 'font-bigger') {
+      const current = reader.getSettings();
+      await reader.applySettings({ fontSize: Math.min(32, current.fontSize + 2) });
+      host.window.setSettings(reader.getSettings());
+    } else if (event.key === 'font-smaller') {
+      const current = reader.getSettings();
+      await reader.applySettings({ fontSize: Math.max(12, current.fontSize - 2) });
+      host.window.setSettings(reader.getSettings());
+    }
+
+    await host.window.show(reader.currentFrame());
+  }
+
+  await host.window.close();
+  const progress = reader.saveProgress();
+  await writeFile('eclive-save.json', JSON.stringify(progress, null, 2), 'utf8');
+  console.log(`已退出，存档写入 eclive-save.json（当前标签 ${progress.label}）`);
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+
+  if (!args.gui) {
+    await runHeadlessDemo(args.storyPath);
+    return;
+  }
+  await runGui(args.storyPath, args.shot);
 }
 
 main().catch((error: unknown) => {
-  if (error instanceof Error) {
-    console.error(`错误：${error.message}`);
-  } else {
-    console.error(error);
-  }
+  console.error(error instanceof Error ? `错误：${error.message}` : error);
   process.exitCode = 1;
 });

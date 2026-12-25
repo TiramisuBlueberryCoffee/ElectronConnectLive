@@ -1,15 +1,21 @@
 {
   "name": "eclive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "ECLive — 面向文字小说的现代阅读器体验引擎（第一阶段：无 Electron）",
+  "description": "ECLive — 面向文字小说的现代阅读器体验引擎（真实窗口 + 真实排版，暂不接 Electron）",
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "node src/tests/run.ts",
-    "start": "node src/main.ts"
+    "start": "node src/main.ts",
+    "gui": "node src/main.ts --gui",
+    "shot": "node src/main.ts --gui --shot out"
+  },
+  "dependencies": {
+    "@kmamal/sdl": "^0.11.13",
+    "@napi-rs/canvas": "^1.2.1"
   }
 }

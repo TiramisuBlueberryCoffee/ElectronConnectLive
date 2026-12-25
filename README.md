@@ -1,9 +1,11 @@
-# ECLive 0.1.0
+# ECLive 0.2.0
 
 面向**文字小说**的现代阅读器体验引擎。口号：**氛围是小说的基本功，也是必须的**。
 
-- 主体语言：TypeScript（零第三方依赖，Node ≥ 22.18 直接跑 `.ts`）
-- **第一阶段不接 Electron**，也没有接任何窗口库
+- 主体语言：TypeScript（核心层零第三方依赖，Node ≥ 22.18 直接跑 `.ts`）
+- **已接真实窗口与真实文字排版**：SDL2 窗口 + Canvas2D 字形度量
+- **仍未接 Electron**（按约定，第一阶段不碰）
+- 音频 / 视频 / 图片解码这一轮未接，占位实现会明确打印“未接入”
 - MCB 只是验证分支，本项目与它完全隔离，不继承任何代码或数据格式
 
 ---
@@ -11,12 +13,15 @@
 ## 现在能跑什么
 
 ```bash
-node src/tests/run.ts    # 自测：99 项检查
-node src/main.ts         # 无窗口演示：加载作品 → 分页阅读 → 执行 Clife → 落到目标场景
-npm run typecheck        # 需要本机有 tsc
+npm install              # 装两个渲染依赖：@kmamal/sdl（窗口）、@napi-rs/canvas（排版）
+node src/tests/run.ts    # 自测：99 项检查（不需要 GUI 库）
+node src/main.ts         # 无窗口演示（内存宿主，纯终端）
+node src/main.ts --gui   # 真实窗口阅读，键盘交互
+node src/main.ts --gui --shot out   # 无头验证：开真窗、渲染 4 帧、存 PNG、自动退出
+npm run typecheck        # tsc 类型检查
 ```
 
-没有 `npm install` 这一步，因为没有任何依赖。
+交互键位：`空格/→` 翻页 · `←` 上一页 · `1-9` 选项 · `B` 书签 · `+/-` 字号 · `ESC/Q` 退出（退出时写 `eclive-save.json`）。
 
 ## 目录
 
@@ -34,9 +39,13 @@ ECLive/
 │  │  ├─ clife/vm.ts              小型 VM：加减、比较、逻辑、条件、跳转、标记
 │  │  └─ reader/reader.ts         阅读器：分页、翻页、选项、书签、设置、存档
 │  ├─ adapters/                   适配器层：具体实现只能长在这里
-│  │  ├─ common/paginate.ts       按字符分页（接排版库后替换）
+│  │  ├─ common/paginate.ts       按字符分页（无 GUI 时的兜底）
+│  │  ├─ gui/canvas-text.ts       真实排版：字体度量断行 + 高度分页
+│  │  ├─ gui/sdl-window.ts        真实窗口：SDL2 + Canvas 呈现 + 键盘事件
+│  │  ├─ gui/gui-host.ts          GUI 宿主（窗口 + 排版 + 真实文件系统）
+│  │  ├─ node/fs.ts               真实文件系统
 │  │  ├─ memory/memory-host.ts    内存宿主（测试用，不产生真实窗口/声音）
-│  │  └─ console/console-host.ts  控制台宿主（无 GUI 时的占位呈现）
+│  │  └─ console/console-host.ts  控制台宿主（占位呈现）
 │  └─ tests/run.ts                自测
 ├─ examples/demo_story/
 │  ├─ story.ecl                   示例作品（通用占位内容）
@@ -127,22 +136,30 @@ end
 
 自测里有一条 `testCorePurity` 会扫 `src/core`，断言核心层没有 `node:` 导入、没有 `adapters/` 引用、没有 electron / sdl / glfw 字样，防止以后被污染。
 
+## 已接的依赖（只有这两个）
+
+| 用途 | 库 | 在哪用 |
+| --- | --- | --- |
+| 窗口 + 键盘输入 | `@kmamal/sdl` 0.11.13 | `src/adapters/gui/sdl-window.ts` |
+| 字体度量 + 文字光栅化 | `@napi-rs/canvas` 1.2.1 | `src/adapters/gui/canvas-text.ts`、`sdl-window.ts` |
+
+核心层没有新增任何导入；`testCorePurity` 仍然在扫 `src/core`，禁止 `node:`、`adapters/`、electron、sdl、glfw。
+
 ## 明确还没做
 
-- 真实窗口与图形渲染（**未接任何窗口库，也未接 Electron**）
-- 真实音频/视频/图片解码与播放（适配器只有占位实现，只记录调用，不出声不出画）
-- 精细排版（目前按字符数分页，不是真正的字形排版）
-- 字体/字号/行距真正作用到画面（设置项已存进存档，但还没有渲染层去消费）
+- **音频 / 视频 / 图片**：`PendingAudio` / `PendingVideo` / `PendingImages` 只打印“未接入”，不出声不出画
+- Electron 宿主（按约定第一阶段不接）
 - Clife 的循环、数组、函数、调试器
-- 多存档槽位、章节目录
+- 多存档槽位、章节目录、鼠标交互（键盘已可用）
+- 高 DPI 缩放、字体选择 UI（字号快捷键已可用）
 
 ## 依赖计划（等你定，我不擅自装）
 
 | 用途 | 候选方向 | 状态 |
 | --- | --- | --- |
-| 窗口 | SDL / GLFW 的 Node 绑定 | 未选，接口已就位 |
-| 排版 | 需要中英文断行、行距、字号缩放 | 未选 |
-| 音频解码/播放 | 最基础的音频库 | 未选 |
+| 窗口 | `@kmamal/sdl` | ✅ 已接（SDL2 预编译二进制） |
+| 排版 | `@napi-rs/canvas` | ✅ 已接（真实字宽断行、字号行距生效） |
+| 音频解码/播放 | 最基础的音频库 | 未接 |
 | 视频 | GIF + MP4，单段 ≤ 30 秒 | 未选 |
 | 图片 | 常见静态图解码 | 未选 |
 | 宿主 | Electron | 第一阶段明确不接 |
