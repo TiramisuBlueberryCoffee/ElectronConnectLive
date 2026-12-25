@@ -1,4 +1,4 @@
-# ECLive 0.4.0
+# ECLive 0.4.1
 
 面向**文字小说**的现代阅读器体验引擎。口号：**氛围是小说的基本功，也是必须的**。
 
@@ -56,6 +56,7 @@ ECLive/
 ├─ examples/demo_story/
 │  ├─ story.clife                 示例作品：一个文件，既有标签也有正文
 │  └─ assets/README.md            资源目录说明（故意留空，用来演示“缺资源只警告”）
+├─ docs/记ECL的更新.md           这是什么、Connect Life 的命名逻辑、对外 API 怎么用
 ├─ docs/SPEC-v0.7.md              技术规格（Clife、缺漏分级、平台无关、视觉版面）
 ├─ docs/archive/                  历史规格 v0.2–v0.6（只作记录）
 └─ types/node-lite.d.ts           自写的 Node 最小声明，替代 @types/node
