@@ -230,8 +230,6 @@ export class Reader {
     const choices =
       this.pageIndex === this.pages.length - 1 ? this.frame.choices.map((choice) => choice.text) : [];
 
-    const bookmarkMark = this.bookmarks.includes(this.currentLabel) ? '★ ' : '';
-
     return {
       title: 'ECLive',
       label: this.currentLabel,
@@ -239,7 +237,9 @@ export class Reader {
       pageIndex: this.pageIndex,
       pageCount: this.pages.length,
       choices,
-      footer: `${bookmarkMark}第 ${this.pageIndex + 1} / ${this.pages.length} 页　字号 ${this.settings.fontSize}　空格翻页　1-9 选项　B 书签`,
+      // 页脚只给事实，怎么排版（怎么放快捷键提示）属于窗口层的事。
+      footer: `第 ${this.pageIndex + 1} / ${this.pages.length} 页`,
+      bookmarked: this.bookmarks.includes(this.currentLabel),
     };
   }
 

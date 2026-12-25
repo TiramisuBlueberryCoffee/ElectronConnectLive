@@ -15,6 +15,8 @@ export type ScreenFrame = {
   readonly pageCount: number;
   readonly choices: readonly string[];
   readonly footer: string;
+  /** 当前场景是否已加书签，页眉的小星标用它。 */
+  readonly bookmarked: boolean;
 };
 
 export type WindowEvent =

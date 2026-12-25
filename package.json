@@ -1,6 +1,6 @@
 {
   "name": "eclive",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "ECLive — 面向文字小说的现代阅读器体验引擎（真实窗口 + 真实排版，暂不接 Electron）",

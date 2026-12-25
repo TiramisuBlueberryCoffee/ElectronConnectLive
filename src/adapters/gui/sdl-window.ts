@@ -7,17 +7,8 @@ import sdl, { type SdlWindow } from '@kmamal/sdl';
 
 import type { IWindow, ScreenFrame, WindowEvent } from '../../core/interfaces.ts';
 import type { ReaderSettings } from '../../core/types.ts';
-import { CanvasTextRenderer, LAYOUT_BOX, resolveFontFamily, type Viewport } from './canvas-text.ts';
-
-const COLORS = {
-  bg: '#16151a',
-  paper: '#1e1d23',
-  text: '#e9e4d9',
-  dim: '#8a8175',
-  accent: '#c9a227',
-  choiceBg: '#26242c',
-  choiceBorder: '#4a4552',
-} as const;
+import { CanvasTextRenderer, type Viewport } from './canvas-text.ts';
+import { paintFrame } from './paint.ts';
 
 export type SdlWindowOptions = {
   readonly width?: number;
@@ -43,6 +34,12 @@ export class SdlGuiWindow implements IWindow {
   private queue: WindowEvent[] = [];
 
   private waiters: ((event: WindowEvent) => void)[] = [];
+
+  /** 当前画面：方向键移动选项时要在窗口内部重绘，所以留一份。 */
+  private lastFrame: ScreenFrame | null = null;
+
+  /** 选项高亮下标；-1 表示没有高亮。 */
+  private selected = -1;
 
   constructor(settings: ReaderSettings, options: SdlWindowOptions = {}) {
     this.settings = { ...settings };
@@ -78,10 +75,7 @@ export class SdlGuiWindow implements IWindow {
       if (event.repeat) {
         return;
       }
-      const mapped = mapKey(event.key);
-      if (mapped !== null) {
-        this.dispatch(mapped);
-      }
+      this.handleKey(event.key);
     });
   }
 
@@ -91,8 +85,19 @@ export class SdlGuiWindow implements IWindow {
   }
 
   async show(frame: ScreenFrame): Promise<void> {
-    this.paint(frame);
-    this.present();
+    this.lastFrame = frame;
+    // 选项换了就重置高亮，避免“上一场选到第 3 项、下一场只有 2 项”时高亮跑丢。
+    if (frame.choices.length === 0) {
+      this.selected = -1;
+    } else if (this.selected < 0 || this.selected >= frame.choices.length) {
+      this.selected = 0;
+    }
+    this.repaint();
+  }
+
+  /** 当前高亮的选项下标（没有选项时是 -1）。 */
+  selectedChoice(): number {
+    return this.selected;
   }
 
   onEvent(handler: (event: WindowEvent) => void): void {
@@ -125,68 +130,70 @@ export class SdlGuiWindow implements IWindow {
   setSettings(settings: ReaderSettings): void {
     this.settings = { ...settings };
     this.text.applySettings(settings);
+    this.repaint();
   }
 
   // ---------------------------------------------------------------- 绘制
 
-  private paint(frame: ScreenFrame): void {
-    const { width, height } = this.viewport();
-    const ctx = this.ctx;
+  private repaint(): void {
+    const frame = this.lastFrame;
+    if (frame === null) {
+      return;
+    }
+    paintFrame(this.ctx, {
+      frame,
+      settings: this.settings,
+      viewport: this.viewport(),
+      selected: this.selected,
+    });
+    this.present();
+  }
 
-    ctx.fillStyle = COLORS.bg;
-    ctx.fillRect(0, 0, width, height);
+  /**
+   * 键盘分派。
+   * 只有“这一页真的有选项”时，方向键和 Enter 才走选项；否则 Enter 就是翻页。
+   * 这样读正文时不会被选项抢走回车。
+   */
+  private handleKey(key: string): void {
+    const hasChoices = (this.lastFrame?.choices.length ?? 0) > 0;
 
-    // 阅读区背景
-    ctx.fillStyle = COLORS.paper;
-    ctx.fillRect(0, 56, width, height - 56);
-
-    // 顶部：标签 + 媒体类型
-    ctx.fillStyle = COLORS.dim;
-    ctx.font = `14px ${resolveFontFamily(this.settings.fontFamily)}`;
-    ctx.textBaseline = 'middle';
-    ctx.fillText(frame.label, LAYOUT_BOX.padX, 28);
-
-    ctx.textAlign = 'right';
-    ctx.fillText(`${frame.pageIndex + 1} / ${frame.pageCount}`, width - LAYOUT_BOX.padX, 28);
-    ctx.textAlign = 'left';
-
-    // 正文
-    ctx.fillStyle = COLORS.text;
-    ctx.font = `${this.settings.fontSize}px ${resolveFontFamily(this.settings.fontFamily)}`;
-    ctx.textBaseline = 'top';
-
-    const lineHeight = this.settings.fontSize * this.settings.lineHeight;
-    // 阅读器已经按同一套排版分好页、断好行，这里照着画即可，
-    // 不再二次断行——否则分页和绘制会用两套结果，行数对不上。
-    let y = LAYOUT_BOX.padTop;
-    for (const line of frame.lines) {
-      ctx.fillText(line, LAYOUT_BOX.padX, y);
-      y += lineHeight;
+    if (hasChoices && (key === 'down' || key === 'tab')) {
+      this.moveSelection(1);
+      return;
+    }
+    if (hasChoices && (key === 'up' || key === 'tabandshift')) {
+      this.moveSelection(-1);
+      return;
+    }
+    if (hasChoices && (key === 'return' || key === 'enter')) {
+      this.dispatch({ type: 'select', index: this.selected });
+      return;
     }
 
-    // 选项
-    const choiceTop = height - LAYOUT_BOX.padBottom - LAYOUT_BOX.choiceReserve;
-    let choiceY = choiceTop;
-    for (const choice of frame.choices) {
-      ctx.fillStyle = COLORS.choiceBg;
-      ctx.fillRect(LAYOUT_BOX.padX, choiceY, width - LAYOUT_BOX.padX * 2, 36);
-      ctx.strokeStyle = COLORS.choiceBorder;
-      ctx.strokeRect(LAYOUT_BOX.padX + 0.5, choiceY + 0.5, width - LAYOUT_BOX.padX * 2 - 1, 35);
-      ctx.fillStyle = COLORS.text;
-      ctx.fillText(choice, LAYOUT_BOX.padX + 16, choiceY + 10);
-      choiceY += 44;
+    if (/^[1-9]$/.test(key) && hasChoices) {
+      const index = Number(key) - 1;
+      if (index < (this.lastFrame?.choices.length ?? 0)) {
+        this.selected = index;
+        this.repaint();
+        this.dispatch({ type: 'select', index });
+      }
+      return;
     }
 
-    // 底部状态 + 操作提示
-    ctx.fillStyle = COLORS.dim;
-    ctx.font = `13px ${resolveFontFamily(this.settings.fontFamily)}`;
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(frame.footer, LAYOUT_BOX.padX, height - 52);
+    const mapped = mapKey(key);
+    if (mapped !== null) {
+      this.dispatch(mapped);
+    }
+  }
 
-    ctx.fillStyle = COLORS.accent;
-    ctx.textAlign = 'right';
-    ctx.fillText('空格/→ 翻页   ← 上一页   1-9 选项   B 书签   ESC 退出', width - LAYOUT_BOX.padX, height - 24);
-    ctx.textAlign = 'left';
+  private moveSelection(delta: number): void {
+    const count = this.lastFrame?.choices.length ?? 0;
+    if (count === 0) {
+      return;
+    }
+    const current = this.selected < 0 ? 0 : this.selected;
+    this.selected = (current + delta + count) % count;
+    this.repaint();
   }
 
   private present(): void {
@@ -217,7 +224,7 @@ export class SdlGuiWindow implements IWindow {
 }
 
 function mapKey(key: string): WindowEvent | null {
-  if (key === 'space' || key === 'right' || key === 'return') {
+  if (key === 'space' || key === 'right' || key === 'pagedown') {
     return { type: 'key', key: 'next' };
   }
   if (key === 'left' || key === 'backspace') {
@@ -234,9 +241,6 @@ function mapKey(key: string): WindowEvent | null {
   }
   if (key === '-' || key === 'underscore') {
     return { type: 'key', key: 'font-smaller' };
-  }
-  if (/^[1-9]$/.test(key)) {
-    return { type: 'select', index: Number(key) - 1 };
   }
   return null;
 }

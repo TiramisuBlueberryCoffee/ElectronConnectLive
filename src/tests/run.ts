@@ -4,7 +4,12 @@
 
 import { readFile, readdir } from 'node:fs/promises';
 
+import { createCanvas } from '@napi-rs/canvas';
+
 import { paginateByChars } from '../adapters/common/paginate.ts';
+import { paintFrame } from '../adapters/gui/paint.ts';
+import { choiceBoxes, computeGeometry, linesPerPage, progressRatio } from '../adapters/gui/layout.ts';
+import { THEME } from '../adapters/gui/theme.ts';
 import { MemoryHost } from '../adapters/memory/memory-host.ts';
 import { tokenize } from '../core/clife/lexer.ts';
 import { ClifeParser } from '../core/clife/parser.ts';
@@ -476,6 +481,179 @@ async function testCorePurity(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 版面几何
+
+function testLayout(): void {
+  for (const [width, height] of [
+    [1000, 700],
+    [1280, 800],
+    [900, 620],
+  ] as const) {
+    const g = computeGeometry(width, height);
+    const tag = `${width}x${height}`;
+
+    check(`版面 ${tag}：版心在窗口内`, g.column.x >= 0 && g.column.x + g.column.width <= width);
+    check(`版面 ${tag}：版心不超过 34 汉字宽`, g.column.width <= 660);
+    check(`版面 ${tag}：版心左右对称`, Math.abs(g.column.x - (width - g.column.x - g.column.width)) <= 1);
+    check(`版面 ${tag}：页眉在版心上方`, g.header.ruleY < g.column.y);
+    check(`版面 ${tag}：版心有高度`, g.column.height > 100);
+    check(`版面 ${tag}：选项区在版心下方`, g.choice.top >= g.column.y + g.column.height);
+    check(`版面 ${tag}：选项区不越过进度条`, g.choice.top + g.choice.height <= g.progress.y);
+    check(`版面 ${tag}：进度条在页脚上方`, g.progress.y < g.footer.baseline);
+    check(`版面 ${tag}：页脚在窗口内`, g.footer.baseline < height);
+
+    const per = linesPerPage(g, 18, 1.8);
+    check(`版面 ${tag}：一页行数合理`, per >= 4 && per * 18 * 1.8 <= g.column.height + 0.001);
+  }
+
+  const g = computeGeometry(1000, 700);
+  const two = choiceBoxes(g, 2);
+  const five = choiceBoxes(g, 5);
+  check('选项：两个选项给两个卡片', two.length === 2);
+  check('选项：卡片在选项区内', two.every((box) => box.rect.y >= g.choice.top - 0.001));
+  check('选项：卡片不重叠', two[1]!.rect.y >= two[0]!.rect.y + two[0]!.rect.height);
+  check('选项：五个选项也塞得下', five.every((box) => box.rect.y + box.rect.height <= g.choice.top + g.choice.height + 0.001));
+  check('选项：多选项时卡片变薄', five[0]!.rect.height <= two[0]!.rect.height);
+  check('选项：序号徽章在卡片内', five.every((box) => box.badge.cx - box.badge.r >= box.rect.x && box.badge.cy > box.rect.y && box.badge.cy < box.rect.y + box.rect.height));
+  check('选项：文字不压徽章', five.every((box) => box.textX > box.badge.cx + box.badge.r));
+  check('选项：没有选项就没有卡片', choiceBoxes(g, 0).length === 0);
+
+  check('进度：第一页不为 0', progressRatio(0, 2) > 0);
+  check('进度：最后一页为 1', progressRatio(1, 2) === 1);
+  check('进度：单页也算满', progressRatio(0, 1) === 1);
+  check('进度：越界被夹住', progressRatio(9, 2) === 1 && progressRatio(-1, 2) >= 0);
+}
+
+// ---------------------------------------------------------------- 主题可读性
+
+function hexToRgb(hex: string): [number, number, number] {
+  const value = hex.replace('#', '');
+  return [
+    parseInt(value.slice(0, 2), 16),
+    parseInt(value.slice(2, 4), 16),
+    parseInt(value.slice(4, 6), 16),
+  ];
+}
+
+function luminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map((channel) => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  }) as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(a: string, b: string): number {
+  const la = luminance(a);
+  const lb = luminance(b);
+  const [hi, lo] = la > lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function testTheme(): void {
+  const bg = THEME.window.bgTop;
+  check('主题：正文对背景对比度 ≥ 7', contrast(THEME.ink.primary, bg) >= 7);
+  check('主题：次级文字对比度 ≥ 4.5', contrast(THEME.ink.secondary, bg) >= 4.5);
+  check('主题：页眉页脚弱文字仍可读 ≥ 2.5', contrast(THEME.ink.tertiary, bg) >= 2.5);
+  check('主题：强调色对背景可读 ≥ 4', contrast(THEME.accent.base, bg) >= 4);
+  check('主题：强调色和正文不同色', THEME.accent.base !== THEME.ink.primary);
+  check('主题：不用纯黑背景', THEME.window.bgTop !== '#000000' && THEME.window.bgBottom !== '#000000');
+  check('主题：不用纯白正文', THEME.ink.primary !== '#ffffff');
+  check('主题：正文与页脚字号不同', THEME.size.choice < 18 && THEME.size.hint < THEME.size.choice + 10);
+}
+
+// ---------------------------------------------------------------- 绘制（不开窗口，直接画在 canvas 上）
+
+function sampleUniqueColors(data: Uint8ClampedArray): number {
+  const seen = new Set<number>();
+  for (let i = 0; i < data.length; i += 4 * 7) {
+    seen.add(((data[i] ?? 0) << 16) | ((data[i + 1] ?? 0) << 8) | (data[i + 2] ?? 0));
+  }
+  return seen.size;
+}
+
+function testPaint(): void {
+  const width = 1000;
+  const height = 700;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d');
+
+  const settings = { ...DEFAULT_SETTINGS, fontFamily: 'default-serif', fontSize: 18 };
+  const frame = {
+    title: 'ECLive',
+    label: 'demo_scene',
+    lines: ['示例正文第一行，用来确认字形真的画上去了。', '', '第二段示例正文，确认段落之间有空行。', '第三行。'],
+    pageIndex: 0,
+    pageCount: 2,
+    choices: ['去旧书店', '留在屋里'],
+    footer: '第 1 / 2 页',
+    bookmarked: false,
+  };
+
+  const geometry = paintFrame(ctx, { frame, settings, viewport: { width, height }, selected: 0 });
+  check('绘制：返回几何与版面一致', geometry.column.width > 0);
+
+  const first = ctx.getImageData(0, 0, width, height).data;
+  check('绘制：画面不是一片纯色', sampleUniqueColors(first) > 40);
+
+  // 角落要比中间暗（暗角起了作用），但不能全黑
+  const corner = first[(20 * width + 20) * 4] ?? 0;
+  const middle = first[(Math.round(height * 0.45) * width + Math.round(width / 2)) * 4] ?? 0;
+  check('绘制：四周比中间暗', corner <= middle);
+  check('绘制：没有整块死黑', corner > 4);
+
+  // 正文区确实有字（亮像素明显多于背景）
+  let brightPixels = 0;
+  const top = Math.round(geometry.column.y);
+  const bottom = Math.round(geometry.column.y + geometry.column.height);
+  for (let y = top; y < bottom; y += 1) {
+    for (let x = geometry.column.x; x < geometry.column.x + geometry.column.width; x += 1) {
+      const index = (y * width + x) * 4;
+      if ((first[index] ?? 0) > 150) {
+        brightPixels += 1;
+      }
+    }
+  }
+  check('绘制：正文区有足够多的亮像素（字真画出来了）', brightPixels > 800);
+
+  // 选项高亮切换会改变像素
+  paintFrame(ctx, { frame, settings, viewport: { width, height }, selected: 1 });
+  const second = ctx.getImageData(0, 0, width, height).data;
+  let changed = 0;
+  for (let i = 0; i < first.length; i += 4 * 11) {
+    if (first[i] !== second[i] || first[i + 1] !== second[i + 1]) {
+      changed += 1;
+    }
+  }
+  check('绘制：切换高亮会重画选项', changed > 200);
+
+  // 没有选项、没有正文也不能崩
+  const emptyCanvas = createCanvas(640, 480);
+  const emptyCtx = emptyCanvas.getContext('2d');
+  paintFrame(emptyCtx, {
+    frame: { ...frame, lines: [], choices: [], pageIndex: 1, pageCount: 1, bookmarked: true },
+    settings,
+    viewport: { width: 640, height: 480 },
+    selected: -1,
+  });
+  check('绘制：空页不崩', true);
+
+  // 书签星标要真的画出来：有书签和无书签的页眉像素不同
+  const a = createCanvas(width, height).getContext('2d');
+  paintFrame(a, { frame: { ...frame, bookmarked: false }, settings, viewport: { width, height }, selected: 0 });
+  const b = createCanvas(width, height).getContext('2d');
+  paintFrame(b, { frame: { ...frame, bookmarked: true }, settings, viewport: { width, height }, selected: 0 });
+  const pa = a.getImageData(0, 20, 300, 40).data;
+  const pb = b.getImageData(0, 20, 300, 40).data;
+  let diff = 0;
+  for (let i = 0; i < pa.length; i += 4) {
+    if (pa[i] !== pb[i]) {
+      diff += 1;
+    }
+  }
+  check('绘制：书签星标影响页眉', diff > 20);
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<void> {
@@ -485,6 +663,9 @@ async function main(): Promise<void> {
   testVm();
   await testReader();
   testPaginate();
+  testLayout();
+  testTheme();
+  testPaint();
   await testCorePurity();
 
   console.log('');

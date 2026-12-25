@@ -5,19 +5,12 @@ import { createCanvas } from '@napi-rs/canvas';
 
 import type { ITextRenderer } from '../../core/interfaces.ts';
 import type { ReaderSettings } from '../../core/types.ts';
+import { computeGeometry, linesPerPage as computeLinesPerPage } from './layout.ts';
 
 export type Viewport = {
   readonly width: number;
   readonly height: number;
 };
-
-export const LAYOUT_BOX = {
-  padX: 72,
-  padTop: 96,
-  padBottom: 96,
-  /** 给选项区预留的高度，分页时一直扣掉，保证最后一页不会和选项重叠。 */
-  choiceReserve: 132,
-} as const;
 
 const FAMILY_MAP: Readonly<Record<string, string>> = {
   'default-serif': '"Noto Serif CJK SC", "AR PL UMing CN", serif',
@@ -75,10 +68,9 @@ export class CanvasTextRenderer implements ITextRenderer {
   async paginate(text: string, settings: ReaderSettings): Promise<readonly string[]> {
     this.settings = { ...settings };
     const blocks = this.wrapBlocks(text, settings);
-    const lineHeight = settings.fontSize * settings.lineHeight;
-    const available =
-      this.viewport.height - LAYOUT_BOX.padTop - LAYOUT_BOX.padBottom - LAYOUT_BOX.choiceReserve;
-    const linesPerPage = Math.max(1, Math.floor(available / lineHeight));
+    const geometry = computeGeometry(this.viewport.width, this.viewport.height);
+    // 版心高度和绘制共用同一个几何，页数不会和画面错位。
+    const linesPerPage = computeLinesPerPage(geometry, settings.fontSize, settings.lineHeight);
 
     if (blocks.length === 0) {
       return [''];
@@ -138,7 +130,7 @@ export class CanvasTextRenderer implements ITextRenderer {
 
   private wrapParagraph(paragraph: string, settings: ReaderSettings): string[] {
     this.measurer.setFont(settings);
-    const maxWidth = this.viewport.width - LAYOUT_BOX.padX * 2;
+    const maxWidth = computeGeometry(this.viewport.width, this.viewport.height).column.width;
     const output: string[] = [];
     let line = '';
     let lastSpace = -1;
