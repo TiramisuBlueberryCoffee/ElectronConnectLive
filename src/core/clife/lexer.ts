@@ -1,12 +1,18 @@
 // Clife 词法。逐行扫描，保留行号用于报错定位。
+// 标签（label）、媒体（media）、正文（say）、选项（choice）、续接（next）都在这里成为普通 token。
 
 import { EngineError } from '../types.ts';
 import type { Token, TokenType } from './ast.ts';
 
 const KEYWORDS: Readonly<Record<string, TokenType>> = {
+  label: 'kw-label',
+  end: 'kw-end',
+  say: 'kw-say',
+  media: 'kw-media',
+  choice: 'kw-choice',
+  next: 'kw-next',
   if: 'kw-if',
   else: 'kw-else',
-  end: 'kw-end',
   jump: 'kw-jump',
   var: 'kw-var',
   mark: 'kw-mark',
@@ -21,6 +27,7 @@ const TWO_CHAR: Readonly<Record<string, TokenType>> = {
   '!=': 'neq',
   '>=': 'gte',
   '<=': 'lte',
+  '->': 'arrow',
 };
 
 const ONE_CHAR: Readonly<Record<string, TokenType>> = {
@@ -31,6 +38,8 @@ const ONE_CHAR: Readonly<Record<string, TokenType>> = {
   '=': 'assign',
   '(': 'lparen',
   ')': 'rparen',
+  ',': 'comma',
+  ':': 'colon',
 };
 
 export function tokenize(source: string): Token[] {
@@ -65,7 +74,7 @@ export function tokenize(source: string): Token[] {
 
       if (/[A-Za-z_]/.test(ch)) {
         let text = '';
-        while (pos < line.length && /[A-Za-z0-9_]/.test(line[pos] ?? '')) {
+        while (pos < line.length && /[A-Za-z0-9_.]/.test(line[pos] ?? '')) {
           text += line[pos];
           pos += 1;
         }

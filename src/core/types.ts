@@ -1,5 +1,5 @@
 // ECLive 核心数据类型。
-// 这一层不认识任何第三方库、不认识 Electron、不认识 Node。
+// 这一层不认识任何第三方库、不认识 Electron、不认识 Node、也不假设平台。
 
 export type MediaType = 'text' | 'audio' | 'video' | 'image';
 
@@ -17,26 +17,6 @@ export type ChoiceDef = {
   readonly text: string;
   readonly target: string;
   readonly line: number;
-};
-
-/** 一个场景（标签）。 */
-export type SceneLabel = {
-  readonly name: string;
-  /** 标签声明的媒体类型集合，允许组合。 */
-  readonly media: readonly MediaType[];
-  readonly resources: readonly MediaResource[];
-  readonly text: string;
-  readonly choices: readonly ChoiceDef[];
-  /** 无选项时的顺序续接目标。 */
-  readonly next: string | null;
-  readonly line: number;
-};
-
-/** 整部作品：标签 + 入口。 */
-export type Story = {
-  readonly entry: string;
-  readonly scenes: ReadonlyMap<string, SceneLabel>;
-  readonly order: readonly string[];
 };
 
 /** 阅读器设置：现代阅读器要让读者能调的东西。 */
@@ -89,6 +69,7 @@ export type EngineErrorCode =
   | 'label-outside'
   | 'label-empty-reference'
   | 'label-unknown'
+  | 'label-missing-end'
   | 'media-type-unknown'
   | 'clife-lex'
   | 'clife-parse'

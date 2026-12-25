@@ -1,250 +1,247 @@
-// Clife 虚拟机：栈式执行，整数/字符串/布尔三种值。
-// 第一版是单遍执行：遇到 jumplabel 就把控制权交给阅读器，然后停机。
-// 这样剧本流不会被反复重跑，阅读器自己决定什么时候再执行一次脚本。
+// Clife VM：小型栈式虚拟机。
+//
+// 单遍执行（不是每帧执行全脚本）：从某个标签开始跑，收集这一场要显示的正文、
+// 媒体声明、选项，遇到 jump / next / choice / halt 就停，交出一个 Frame 给阅读器。
+// 阅读器负责分页和绘制，VM 不碰任何平台 API。
 
-import { EngineError } from '../types.ts';
-import type { ClifeValue } from '../types.ts';
-import type { Op } from './ast.ts';
+import { EngineError, type ClifeValue, type MediaType } from '../types.ts';
+import type { CompiledProgram, Op } from './ast.ts';
 
-export type VMHooks = {
-  /** 跳到某个标签；阅读器负责真正切场景。 */
-  readonly jump: (label: string) => Promise<void>;
-  readonly onMark?: (name: string) => void;
-  readonly onUnmark?: (name: string) => void;
+export type FrameChoice = {
+  readonly text: string;
+  readonly target: string;
 };
 
-export type VMRunResult = {
-  readonly jumpedTo: string | null;
-  readonly steps: number;
+export type FrameMedia = {
+  readonly mediaType: MediaType;
+  readonly path: string;
+};
+
+/** 一场的执行结果。 */
+export type Frame = {
+  readonly label: string;
+  readonly media: readonly MediaType[];
+  /** 这一场收集到的正文段落，按出现顺序。 */
+  readonly paragraphs: readonly string[];
+  readonly resources: readonly FrameMedia[];
+  readonly choices: readonly FrameChoice[];
+  /** 无选项时的顺序续接；null 表示到此为止。 */
+  readonly next: string | null;
+  /** 变量表快照。 */
   readonly variables: Readonly<Record<string, ClifeValue>>;
   readonly marks: readonly string[];
+  /** 是否因为没路可走而结束（读到作品末尾）。 */
+  readonly ended: boolean;
 };
 
-export const VM_LIMITS = {
-  maxSteps: 10000,
-  maxValue: 1_000_000_000,
-} as const;
+export type VmState = {
+  variables: Record<string, ClifeValue>;
+  marks: Set<string>;
+};
 
-export class ClifeVM {
-  private readonly variables = new Map<string, ClifeValue>();
-  private readonly marks = new Set<string>();
+export function createState(): VmState {
+  return { variables: {}, marks: new Set<string>() };
+}
 
-  getVariables(): Readonly<Record<string, ClifeValue>> {
-    const result: Record<string, ClifeValue> = {};
-    for (const [key, value] of this.variables) {
-      result[key] = value;
+const MAX_STEPS = 200000;
+
+export class ClifeVm {
+  private readonly program: CompiledProgram;
+
+  readonly state: VmState;
+
+  constructor(program: CompiledProgram, state: VmState = createState()) {
+    this.program = program;
+    this.state = state;
+  }
+
+  /** 跑一场，返回 Frame。 */
+  run(labelName: string): Frame {
+    const ops = this.program.labels.get(labelName);
+    if (ops === undefined) {
+      throw new EngineError('label-unknown', `跳转到未声明的标签："${labelName}"`, 0);
     }
-    return result;
-  }
 
-  getMarks(): readonly string[] {
-    return [...this.marks].sort();
-  }
-
-  setVariable(name: string, value: ClifeValue): void {
-    this.variables.set(name, value);
-  }
-
-  restore(variables: Readonly<Record<string, ClifeValue>>, marks: readonly string[]): void {
-    this.variables.clear();
-    for (const [key, value] of Object.entries(variables)) {
-      this.variables.set(key, value);
-    }
-    this.marks.clear();
-    for (const mark of marks) {
-      this.marks.add(mark);
-    }
-  }
-
-  async run(code: readonly Op[], hooks: VMHooks): Promise<VMRunResult> {
-    const stack: ClifeValue[] = [];
-    let pc = 0;
+    const paragraphs: string[] = [];
+    const resources: FrameMedia[] = [];
+    const choices: FrameChoice[] = [];
+    let next: string | null = null;
+    let ended = false;
+    let ip = 0;
     let steps = 0;
-    let jumpedTo: string | null = null;
 
-    const pop = (): ClifeValue => {
-      const value = stack.pop();
-      if (value === undefined) {
-        throw new EngineError('clife-runtime', '栈下溢：表达式不完整', 0);
-      }
-      return value;
-    };
+    const stack: ClifeValue[] = [];
 
-    const popNumber = (): number => {
-      const value = pop();
-      if (typeof value !== 'number') {
-        throw new EngineError('clife-runtime', `这里需要数字，实际拿到 ${typeof value}`, 0);
-      }
-      return value;
-    };
-
-    while (pc < code.length) {
+    for (;;) {
       steps += 1;
-      if (steps > VM_LIMITS.maxSteps) {
-        throw new EngineError('clife-runtime', `执行步数超过上限 ${VM_LIMITS.maxSteps}，可能有死循环`, 0);
+      if (steps > MAX_STEPS) {
+        throw new EngineError('clife-runtime', `标签 "${labelName}" 执行步数超限，可能有死循环`, 0);
       }
 
-      const instruction = code[pc];
-      if (instruction === undefined) {
+      const op: Op | undefined = ops[ip];
+      if (op === undefined) {
+        ended = true;
         break;
       }
-      pc += 1;
+      ip += 1;
 
-      switch (instruction.op) {
-        case 'push': {
-          stack.push(instruction.value);
+      switch (op.op) {
+        case 'push':
+          stack.push(op.value);
           break;
-        }
-        case 'pushs': {
-          stack.push(instruction.value);
+
+        case 'pushs':
+          stack.push(op.value);
           break;
-        }
+
         case 'load': {
-          const value = this.variables.get(instruction.name);
-          if (value === undefined) {
-            throw new EngineError('clife-undefined-variable', `变量 "${instruction.name}" 还没有定义`, 0);
+          if (!(op.name in this.state.variables)) {
+            throw new EngineError('clife-undefined-variable', `读取未声明的变量："${op.name}"`, 0);
           }
-          stack.push(value);
+          stack.push(this.state.variables[op.name] ?? 0);
           break;
         }
-        case 'declare': {
-          if (this.variables.has(instruction.name)) {
-            throw new EngineError('clife-runtime', `变量 "${instruction.name}" 重复声明`, 0);
-          }
-          this.variables.set(instruction.name, pop());
-          break;
-        }
+
+        case 'declare':
         case 'store': {
-          if (!this.variables.has(instruction.name)) {
-            throw new EngineError('clife-undefined-variable', `赋值给未声明的变量 "${instruction.name}"`, 0);
-          }
-          this.variables.set(instruction.name, pop());
+          const value = stack.pop() ?? 0;
+          this.state.variables[op.name] = value;
           break;
         }
-        case 'add': {
-          const right = popNumber();
-          const left = popNumber();
-          const sum = left + right;
-          if (Math.abs(sum) > VM_LIMITS.maxValue) {
-            throw new EngineError('clife-runtime', `数值超出上限 ${VM_LIMITS.maxValue}`, 0);
-          }
-          stack.push(sum);
-          break;
-        }
-        case 'sub': {
-          const right = popNumber();
-          const left = popNumber();
-          stack.push(left - right);
-          break;
-        }
-        case 'eq': {
-          const right = pop();
-          const left = pop();
-          stack.push(left === right);
-          break;
-        }
-        case 'neq': {
-          const right = pop();
-          const left = pop();
-          stack.push(left !== right);
-          break;
-        }
-        case 'gt': {
-          const right = popNumber();
-          const left = popNumber();
-          stack.push(left > right);
-          break;
-        }
-        case 'lt': {
-          const right = popNumber();
-          const left = popNumber();
-          stack.push(left < right);
-          break;
-        }
-        case 'gte': {
-          const right = popNumber();
-          const left = popNumber();
-          stack.push(left >= right);
-          break;
-        }
+
+        case 'add':
+        case 'sub':
+        case 'eq':
+        case 'neq':
+        case 'gt':
+        case 'lt':
+        case 'gte':
         case 'lte': {
-          const right = popNumber();
-          const left = popNumber();
-          stack.push(left <= right);
+          const right = stack.pop() ?? 0;
+          const left = stack.pop() ?? 0;
+          stack.push(binary(op.op, left, right));
           break;
         }
+
         case 'not': {
-          stack.push(!truthy(pop()));
+          const value = stack.pop() ?? 0;
+          stack.push(!truthy(value));
           break;
         }
+
         case 'and': {
-          const right = pop();
-          const left = pop();
+          const right = stack.pop() ?? 0;
+          const left = stack.pop() ?? 0;
           stack.push(truthy(left) && truthy(right));
           break;
         }
+
         case 'or': {
-          const right = pop();
-          const left = pop();
+          const right = stack.pop() ?? 0;
+          const left = stack.pop() ?? 0;
           stack.push(truthy(left) || truthy(right));
           break;
         }
-        case 'jmp': {
-          pc = instruction.target;
+
+        case 'jmp':
+          ip = op.target;
           break;
-        }
+
         case 'jz': {
-          if (!truthy(pop())) {
-            pc = instruction.target;
+          const value = stack.pop() ?? 0;
+          if (!truthy(value)) {
+            ip = op.target;
           }
           break;
         }
-        case 'mark': {
-          this.marks.add(instruction.name);
-          hooks.onMark?.(instruction.name);
+
+        case 'say':
+          paragraphs.push(op.text);
           break;
-        }
-        case 'unmark': {
-          this.marks.delete(instruction.name);
-          hooks.onUnmark?.(instruction.name);
+
+        case 'media':
+          resources.push({ mediaType: op.mediaType, path: op.path });
           break;
-        }
-        case 'jumplabel': {
-          jumpedTo = instruction.label;
-          await hooks.jump(instruction.label);
-          return {
-            jumpedTo,
-            steps,
-            variables: this.getVariables(),
-            marks: this.getMarks(),
-          };
-        }
-        case 'halt': {
-          return {
-            jumpedTo,
-            steps,
-            variables: this.getVariables(),
-            marks: this.getMarks(),
-          };
-        }
+
+        case 'choicereg':
+          choices.push({ text: op.text, target: op.target });
+          break;
+
+        case 'nextreg':
+          next = op.target;
+          break;
+
+        case 'mark':
+          this.state.marks.add(op.name);
+          break;
+
+        case 'unmark':
+          this.state.marks.delete(op.name);
+          break;
+
+        case 'jumplabel':
+          next = op.label;
+          break;
+
+        case 'halt':
+          ended = choices.length === 0 && next === null;
+          break;
+      }
+
+      // halt / jumplabel / nextreg 都把控制权交回阅读器：这一场到此为止，
+      // 让读者先看到正文，再由阅读器决定是翻页、还是自动进入下一个标签。
+      if (op.op === 'halt' || op.op === 'jumplabel' || op.op === 'nextreg') {
+        break;
       }
     }
 
+    // 有选项时，读者必须选；没有选项又有 next 就自动往下走；都没有就是到头了。
+    if (choices.length === 0 && next === null) {
+      ended = true;
+    }
+
+    const media = this.program.media.get(labelName) ?? ['text'];
+
     return {
-      jumpedTo,
-      steps,
-      variables: this.getVariables(),
-      marks: this.getMarks(),
+      label: labelName,
+      media,
+      paragraphs,
+      resources,
+      choices,
+      next,
+      variables: { ...this.state.variables },
+      marks: [...this.state.marks],
+      ended,
     };
   }
 }
 
-export function truthy(value: ClifeValue): boolean {
-  if (typeof value === 'boolean') {
-    return value;
+function truthy(value: ClifeValue): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  return value.length > 0;
+}
+
+function binary(op: string, left: ClifeValue, right: ClifeValue): ClifeValue {
+  switch (op) {
+    case 'add':
+      if (typeof left === 'string' || typeof right === 'string') {
+        return `${left}${right}`;
+      }
+      return Number(left) + Number(right);
+    case 'sub':
+      return Number(left) - Number(right);
+    case 'eq':
+      return left === right;
+    case 'neq':
+      return left !== right;
+    case 'gt':
+      return Number(left) > Number(right);
+    case 'lt':
+      return Number(left) < Number(right);
+    case 'gte':
+      return Number(left) >= Number(right);
+    default:
+      return Number(left) <= Number(right);
   }
-  if (typeof value === 'number') {
-    return value !== 0;
-  }
-  return value !== '';
 }

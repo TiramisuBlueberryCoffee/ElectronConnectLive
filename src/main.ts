@@ -4,16 +4,18 @@
 //   node src/main.ts --gui            → 真实窗口（SDL2 + Canvas2D 排版），键盘交互
 //   node src/main.ts --gui --shot out → 无头验证：开真窗、渲染若干帧、存 PNG、自动退出
 //
-// 作品路径默认 examples/demo_story/story.ecl，可用 --story <path> 指定。
+// 作品路径默认 examples/demo_story/story.clife，可用 --story <path> 指定。
+// Clife 是唯一的叙事语言：作品文件里既有标签，也有正文、选项和跳转。
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 
 import { GuiHost } from './adapters/gui/gui-host.ts';
 import { MemoryHost } from './adapters/memory/memory-host.ts';
 import { Reader } from './core/reader/reader.ts';
 import { DEFAULT_SETTINGS, type ReaderSettings } from './core/types.ts';
 
-const DEFAULT_STORY = 'examples/demo_story/story.ecl';
+const DEFAULT_STORY = 'examples/demo_story/story.clife';
 
 type Args = {
   readonly gui: boolean;
@@ -49,10 +51,12 @@ async function runHeadlessDemo(storyPath: string): Promise<void> {
   host.files.set('demo_clip.mp4', '');
 
   const reader = new Reader(host);
+  reader.setBaseDir(dirname(storyPath));
   await reader.load(storySource);
 
   console.log('=== 无窗口演示（内存宿主） ===');
-  console.log(`入口标签：${reader.getCurrentLabel()}，标签总数：${reader.getStory().scenes.size}`);
+  console.log(`入口标签：${reader.getCurrentLabel()}，标签总数：${reader.getLabelCount()}`);
+  console.log(`标签：${reader.getLabels().join(' → ')}`);
   for (const warning of reader.getWarnings()) {
     console.log(`  警告：${warning.message}`);
   }
@@ -80,6 +84,7 @@ async function runGui(storyPath: string, shotDir: string | null): Promise<void> 
   await host.window.open('ECLive — demo_story');
 
   const reader = new Reader(host);
+  reader.setBaseDir(dirname(storyPath));
   await reader.load(storySource);
 
   for (const warning of reader.getWarnings()) {
@@ -135,9 +140,8 @@ async function runGui(storyPath: string, shotDir: string | null): Promise<void> 
     } else if (event.key === 'quit') {
       break;
     } else if (event.key === 'next') {
-      if (reader.getChoices().length === 0) {
-        await reader.advance();
-      }
+      // 有选项也要能先翻页读完正文：advance 自己判断“还在中间页就翻页、到了末页且要选就等选”。
+      await reader.advance();
     } else if (event.key === 'prev') {
       reader.prevPage();
     } else if (event.key === 'bookmark') {

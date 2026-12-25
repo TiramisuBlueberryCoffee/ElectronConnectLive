@@ -1,24 +1,51 @@
 // 阅读器：现代阅读器体验的核心。
-// 负责分页、翻页、选项、进度、书签、设置，并把该显示的内容整理成 ScreenFrame。
-// 它只通过 IHost 与外界打交道，不认识具体窗口库。
+//
+// 它消费编译好的 Clife 程序：每个标签是一场，ClifeVm 跑一场交出一个 Frame，
+// 阅读器负责分页、翻页、选项、进度、书签、设置，并把该显示的内容整理成 ScreenFrame。
+// 它只通过 IHost 与外界打交道，不认识具体窗口库，也不认识任何平台。
 
 import type { IHost, ScreenFrame } from '../interfaces.ts';
-import { EngineError, type ClifeValue, type ReaderProgress, type ReaderSettings, type SceneLabel, type Story, type Warning } from '../types.ts';
-import { DEFAULT_SETTINGS } from '../types.ts';
-import { parseStory } from '../label/parser.ts';
+import {
+  DEFAULT_SETTINGS,
+  EngineError,
+  type ClifeValue,
+  type MediaType,
+  type ReaderProgress,
+  type ReaderSettings,
+  type Warning,
+} from '../types.ts';
+import type { CompiledProgram } from '../clife/ast.ts';
+import { tokenize } from '../clife/lexer.ts';
+import { ClifeParser } from '../clife/parser.ts';
+import { compileProgram } from '../clife/compiler.ts';
+import { ClifeVm, createState, type Frame, type FrameChoice, type VmState } from '../clife/vm.ts';
 
 export type ReaderState = 'idle' | 'reading' | 'awaiting-choice' | 'ended';
+
+export type LoadResult = {
+  readonly entry: string;
+  readonly labels: readonly string[];
+  readonly warnings: readonly Warning[];
+};
 
 export class Reader {
   private readonly host: IHost;
 
-  private story: Story | null = null;
+  private program: CompiledProgram | null = null;
+
+  private vm: ClifeVm | null = null;
+
+  private vmState: VmState = createState();
 
   private settings: ReaderSettings = { ...DEFAULT_SETTINGS };
 
   private currentLabel = '';
 
-  private pages: readonly string[] = [];
+  private frame: Frame | null = null;
+
+  private paragraphs: readonly string[] = [];
+
+  private pages: readonly string[] = [''];
 
   private pageIndex = 0;
 
@@ -28,10 +55,8 @@ export class Reader {
 
   private state: ReaderState = 'idle';
 
-  /** 由宿主侧（Clife VM）交进来的状态，存档时一起存，读档时还给宿主。 */
-  private vmVariables: Record<string, ClifeValue> = {};
-
-  private vmMarks: string[] = [];
+  /** 作品文件所在目录，用于解析相对资源路径。 */
+  private baseDir = '.';
 
   constructor(host: IHost) {
     this.host = host;
@@ -39,278 +64,293 @@ export class Reader {
 
   // ---------------------------------------------------------------- 加载
 
-  async load(source: string, entry?: string): Promise<void> {
-    const parsed = parseStory(source, entry);
-    this.story = parsed.story;
-    this.warnings = [...parsed.warnings];
+  /**
+   * 加载一部作品。
+   * 阻断性错误（标签重名、跳到未声明标签、语法错）直接抛 EngineError；
+   * 资源缺失只记警告，不阻断。
+   */
+  async load(source: string, entry?: string): Promise<LoadResult> {
+    const program = compileProgram(new ClifeParser(tokenize(source)).parseProgram());
+    this.program = program;
+
+    const start = entry ?? program.order[0];
+    if (start === undefined) {
+      throw new EngineError('label-syntax', '作品里没有可用的标签', 1);
+    }
+    if (!program.labels.has(start)) {
+      throw new EngineError('label-unknown', `入口标签不存在："${start}"`, 0);
+    }
+
+    this.vmState = createState();
+    this.vm = new ClifeVm(program, this.vmState);
+    this.bookmarks = [];
+    this.warnings = [];
+
     await this.host.text.applySettings(this.settings);
-    await this.enter(parsed.story.entry);
+    await this.enter(start);
+
+    return { entry: start, labels: program.order, warnings: this.getWarnings() };
+  }
+
+  /** 设定资源根目录（作品文件所在目录）。由宿主的适配器决定如何拼路径。 */
+  setBaseDir(dir: string): void {
+    this.baseDir = dir;
   }
 
   getWarnings(): readonly Warning[] {
     return this.warnings;
   }
 
-  getStory(): Story {
-    if (this.story === null) {
-      throw new EngineError('reader-not-loaded', '还没有加载任何作品', 0);
-    }
-    return this.story;
+  getLabelCount(): number {
+    return this.program?.order.length ?? 0;
   }
 
-  getState(): ReaderState {
-    return this.state;
-  }
-
-  // ---------------------------------------------------------------- 场景
-
-  getCurrentScene(): SceneLabel {
-    const story = this.getStory();
-    const scene = story.scenes.get(this.currentLabel);
-    if (scene === undefined) {
-      throw new EngineError('label-unknown', `当前标签 "${this.currentLabel}" 不存在`, 0);
-    }
-    return scene;
+  getLabels(): readonly string[] {
+    return this.program?.order ?? [];
   }
 
   getCurrentLabel(): string {
     return this.currentLabel;
   }
 
-  /** 进入某个标签：分页 + 按类型集合加载媒体。资源缺失只警告。 */
-  async enter(label: string): Promise<void> {
-    const story = this.getStory();
-    const scene = story.scenes.get(label);
-    if (scene === undefined) {
-      throw new EngineError('label-unknown', `跳转到未声明的标签 "${label}"`, 0);
-    }
-
-    // 离开上一个场景时停掉它的媒体，避免模块常驻。
-    await this.stopMedia(this.currentLabel);
-
-    this.currentLabel = label;
-    this.pageIndex = 0;
-
-    const paginated = await this.host.text.paginate(scene.text, this.settings);
-    this.pages = paginated.length === 0 ? [''] : paginated;
-
-    for (const resource of scene.resources) {
-      const exists = await this.host.files.exists(resource.path);
-      if (!exists) {
-        this.warnings.push({
-          kind: 'resource-missing',
-          message: `资源缺失：${resource.path}（仅警告，继续运行）`,
-          line: resource.line,
-        });
-        continue;
-      }
-
-      if (!scene.media.includes(resource.type)) {
-        continue;
-      }
-
-      if (resource.type === 'audio') {
-        await this.host.audio.load(resource.path);
-        await this.host.audio.setVolume(this.host.volume('audio'));
-        await this.host.audio.play();
-      } else if (resource.type === 'video') {
-        await this.host.video.load(resource.path);
-        await this.host.video.play();
-      } else if (resource.type === 'image') {
-        await this.host.images.decode(resource.path);
-      }
-    }
-
-    this.state = scene.choices.length > 0 ? 'awaiting-choice' : 'reading';
-    if (scene.next === null && scene.choices.length === 0) {
-      this.state = 'ended';
-    }
+  getState(): ReaderState {
+    return this.state;
   }
 
-  private async stopMedia(label: string): Promise<void> {
-    const story = this.story;
-    if (story === null || label === '') {
-      return;
-    }
-    const scene = story.scenes.get(label);
-    if (scene === undefined) {
-      return;
-    }
-    if (scene.resources.some((resource) => resource.type === 'audio')) {
-      await this.host.audio.stop();
-    }
-    if (scene.resources.some((resource) => resource.type === 'video')) {
-      await this.host.video.stop();
-    }
-  }
-
-  // ---------------------------------------------------------------- 翻页
-
-  getPageIndex(): number {
-    return this.pageIndex;
-  }
-
-  getPageCount(): number {
-    return this.pages.length;
-  }
-
-  getCurrentText(): string {
-    return this.pages[this.pageIndex] ?? '';
-  }
-
-  isLastPage(): boolean {
-    return this.pageIndex >= this.pages.length - 1;
-  }
-
-  nextPage(): boolean {
-    if (this.isLastPage()) {
-      return false;
-    }
-    this.pageIndex += 1;
-    return true;
-  }
-
-  prevPage(): boolean {
-    if (this.pageIndex === 0) {
-      return false;
-    }
-    this.pageIndex -= 1;
-    return true;
-  }
-
-  /** 翻到最后一页后继续：有 next 就切场景，有选项就等选择。 */
-  async advance(): Promise<boolean> {
-    if (!this.isLastPage()) {
-      this.nextPage();
-      return true;
-    }
-    const scene = this.getCurrentScene();
-    if (scene.next !== null) {
-      await this.enter(scene.next);
-      return true;
-    }
-    return false;
-  }
-
-  async jumpTo(label: string): Promise<void> {
-    await this.enter(label);
-  }
-
-  // ---------------------------------------------------------------- 选项
-
-  getChoices(): readonly { text: string; target: string }[] {
-    const scene = this.getCurrentScene();
-    if (!this.isLastPage()) {
-      return [];
-    }
-    return scene.choices.map((choice) => ({ text: choice.text, target: choice.target }));
-  }
-
-  async choose(index: number): Promise<void> {
-    const choices = this.getChoices();
-    if (choices.length === 0) {
-      throw new EngineError('reader-not-loaded', '当前场景没有可选项', 0);
-    }
-    const choice = choices[index];
-    if (choice === undefined) {
-      throw new EngineError('reader-not-loaded', `选项下标越界：${index}`, 0);
-    }
-    await this.enter(choice.target);
-  }
-
-  // ---------------------------------------------------------------- 阅读设置
-
-  async applySettings(patch: Partial<ReaderSettings>): Promise<ReaderSettings> {
-    this.settings = { ...this.settings, ...patch };
-    await this.host.text.applySettings(this.settings);
-    // 分页宽度变了，当前场景要重排。
-    const scene = this.getStory().scenes.get(this.currentLabel);
-    if (scene !== undefined) {
-      const page = this.pageIndex;
-      const paginated = await this.host.text.paginate(scene.text, this.settings);
-      this.pages = paginated.length === 0 ? [''] : paginated;
-      this.pageIndex = Math.min(page, this.pages.length - 1);
-    }
-    return { ...this.settings };
+  getChoices(): readonly FrameChoice[] {
+    return this.frame?.choices ?? [];
   }
 
   getSettings(): ReaderSettings {
     return { ...this.settings };
   }
 
-  // ---------------------------------------------------------------- 书签
+  getPageCount(): number {
+    return this.pages.length;
+  }
 
-  toggleBookmark(label = this.currentLabel): boolean {
-    const index = this.bookmarks.indexOf(label);
-    if (index >= 0) {
-      this.bookmarks.splice(index, 1);
-      return false;
+  getPageIndex(): number {
+    return this.pageIndex;
+  }
+
+  // ---------------------------------------------------------------- 进入一场
+
+  private async enter(labelName: string): Promise<void> {
+    if (this.vm === null) {
+      throw new EngineError('reader-not-loaded', '还没有加载任何作品', 0);
     }
-    this.bookmarks.push(label);
-    this.bookmarks.sort();
-    return true;
+
+    const frame = this.vm.run(labelName);
+    this.frame = frame;
+    this.currentLabel = frame.label;
+    this.paragraphs = frame.paragraphs;
+
+    await this.checkResources(frame);
+
+    const text = frame.paragraphs.join('\n\n');
+    this.pages = await this.host.text.paginate(text, this.settings);
+    if (this.pages.length === 0) {
+      this.pages = [''];
+    }
+    this.pageIndex = 0;
+    this.state = frame.choices.length > 0 ? 'awaiting-choice' : frame.ended ? 'ended' : 'reading';
+
+    await this.playSceneMedia(frame);
+  }
+
+  /**
+   * 资源检查：声明了但缺失 / 打不开 → 只警告。
+   * 这是作者自测承担的范围，引擎不拦。
+   */
+  private async checkResources(frame: Frame): Promise<void> {
+    for (const resource of frame.resources) {
+      const full = this.host.files.resolve(this.baseDir, resource.path);
+      const exists = await this.host.files.exists(full);
+      if (!exists) {
+        this.warnings.push({
+          kind: 'resource-missing',
+          message: `标签 "${frame.label}" 声明了 ${resource.mediaType} 资源但文件不存在：${resource.path}（继续加载）`,
+          line: 0,
+        });
+      }
+    }
+
+    // 声明了某类媒体，但这一场没有对应资源 → 提示，不阻断。
+    const used = new Set<MediaType>(frame.resources.map((item) => item.mediaType));
+    for (const declared of frame.media) {
+      if (declared === 'text') {
+        continue;
+      }
+      if (!used.has(declared)) {
+        this.warnings.push({
+          kind: 'media-type-unused',
+          message: `标签 "${frame.label}" 声明了 ${declared} 类型，但这一场没有 ${declared} 资源`,
+          line: 0,
+        });
+      }
+    }
+  }
+
+  private async playSceneMedia(frame: Frame): Promise<void> {
+    for (const resource of frame.resources) {
+      const full = this.host.files.resolve(this.baseDir, resource.path);
+      if (!(await this.host.files.exists(full))) {
+        continue;
+      }
+      if (resource.mediaType === 'audio') {
+        await this.host.audio.load(full);
+        await this.host.audio.play();
+      } else if (resource.mediaType === 'video') {
+        await this.host.video.load(full);
+        await this.host.video.play();
+      } else if (resource.mediaType === 'image') {
+        try {
+          await this.host.images.decode(full);
+        } catch {
+          this.warnings.push({
+            kind: 'resource-missing',
+            message: `图片解码失败：${resource.path}（继续加载）`,
+            line: 0,
+          });
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- 翻页
+
+  currentFrame(): ScreenFrame {
+    if (this.frame === null) {
+      throw new EngineError('reader-not-loaded', '还没有加载任何作品', 0);
+    }
+
+    const pageText = this.pages[this.pageIndex] ?? '';
+    const lines = pageText === '' ? [] : pageText.split('\n');
+
+    const choices =
+      this.pageIndex === this.pages.length - 1 ? this.frame.choices.map((choice) => choice.text) : [];
+
+    const bookmarkMark = this.bookmarks.includes(this.currentLabel) ? '★ ' : '';
+
+    return {
+      title: 'ECLive',
+      label: this.currentLabel,
+      lines,
+      pageIndex: this.pageIndex,
+      pageCount: this.pages.length,
+      choices,
+      footer: `${bookmarkMark}第 ${this.pageIndex + 1} / ${this.pages.length} 页　字号 ${this.settings.fontSize}　空格翻页　1-9 选项　B 书签`,
+    };
+  }
+
+  nextPage(): boolean {
+    if (this.pageIndex + 1 < this.pages.length) {
+      this.pageIndex += 1;
+      return true;
+    }
+    return false;
+  }
+
+  prevPage(): boolean {
+    if (this.pageIndex > 0) {
+      this.pageIndex -= 1;
+      return true;
+    }
+    return false;
+  }
+
+  /** 在最后一页按确认：有选项就等选，没选项就顺序往下走。 */
+  async advance(): Promise<void> {
+    if (this.nextPage()) {
+      return;
+    }
+    if (this.getChoices().length > 0) {
+      return;
+    }
+    const next = this.frame?.next ?? null;
+    if (next !== null) {
+      await this.enter(next);
+    }
+  }
+
+  async choose(index: number): Promise<void> {
+    const choice = this.frame?.choices[index];
+    if (choice === undefined) {
+      throw new EngineError('clife-runtime', `没有第 ${index + 1} 个选项`, 0);
+    }
+    await this.enter(choice.target);
+  }
+
+  /** 直接跳到某个标签（调试/手动跳转用）。 */
+  async goTo(labelName: string): Promise<void> {
+    if (this.program === null || !this.program.labels.has(labelName)) {
+      throw new EngineError('label-unknown', `跳转到未声明的标签："${labelName}"`, 0);
+    }
+    await this.enter(labelName);
+  }
+
+  // ---------------------------------------------------------------- 设置 / 书签 / 存档
+
+  async applySettings(patch: Partial<ReaderSettings>): Promise<void> {
+    this.settings = { ...this.settings, ...patch };
+    await this.host.text.applySettings(this.settings);
+    const text = this.paragraphs.join('\n\n');
+    this.pages = await this.host.text.paginate(text, this.settings);
+    if (this.pages.length === 0) {
+      this.pages = [''];
+    }
+    this.pageIndex = Math.min(this.pageIndex, this.pages.length - 1);
+  }
+
+  toggleBookmark(): boolean {
+    const has = this.bookmarks.includes(this.currentLabel);
+    this.bookmarks = has
+      ? this.bookmarks.filter((name) => name !== this.currentLabel)
+      : [...this.bookmarks, this.currentLabel];
+    return !has;
   }
 
   getBookmarks(): readonly string[] {
-    return [...this.bookmarks];
+    return this.bookmarks;
   }
 
-  // ---------------------------------------------------------------- 进度
-
-  /** 把 Clife 的变量与标记交给阅读器，存档时一起落盘。 */
-  attachState(variables: Readonly<Record<string, ClifeValue>>, marks: readonly string[]): void {
-    this.vmVariables = { ...variables };
-    this.vmMarks = [...marks];
+  getVariables(): Readonly<Record<string, ClifeValue>> {
+    return { ...this.vmState.variables };
   }
 
-  /** 读档后把变量与标记还给宿主，宿主再灌回 VM。 */
-  getAttachedState(): { variables: Record<string, ClifeValue>; marks: string[] } {
-    return { variables: { ...this.vmVariables }, marks: [...this.vmMarks] };
-  }
-
-  /** 只存标签名，不存任何内部编号。 */
   saveProgress(): ReaderProgress {
     return {
       format: 1,
       label: this.currentLabel,
       pageIndex: this.pageIndex,
-      variables: { ...this.vmVariables },
-      marks: [...this.vmMarks],
+      variables: { ...this.vmState.variables },
+      marks: [...this.vmState.marks],
       bookmarks: [...this.bookmarks],
       settings: { ...this.settings },
     };
   }
 
-  async loadProgress(progress: ReaderProgress): Promise<void> {
+  async restoreProgress(progress: ReaderProgress): Promise<void> {
     if (progress.format !== 1) {
-      throw new EngineError('save-invalid', `存档格式不支持：${progress.format}`, 0);
+      throw new EngineError('save-invalid', `存档格式不认识：${String(progress.format)}`, 0);
     }
+    if (this.program === null) {
+      throw new EngineError('reader-not-loaded', '读档前要先加载作品', 0);
+    }
+    if (!this.program.labels.has(progress.label)) {
+      throw new EngineError('save-invalid', `存档里的标签在这部作品里不存在："${progress.label}"`, 0);
+    }
+
+    this.vmState = {
+      variables: { ...progress.variables },
+      marks: new Set(progress.marks),
+    };
+    this.vm = new ClifeVm(this.program, this.vmState);
     this.bookmarks = [...progress.bookmarks];
     this.settings = { ...progress.settings };
-    this.vmVariables = { ...progress.variables };
-    this.vmMarks = [...progress.marks];
     await this.host.text.applySettings(this.settings);
+
     await this.enter(progress.label);
-    this.pageIndex = Math.min(Math.max(progress.pageIndex, 0), this.pages.length - 1);
-  }
-
-  // ---------------------------------------------------------------- 呈现
-
-  currentFrame(): ScreenFrame {
-    const scene = this.getCurrentScene();
-    const choices = this.getChoices().map((choice, index) => `${index + 1}. ${choice.text}`);
-    const mediaNote = scene.media.length > 1 ? scene.media.join('+') : scene.media[0] ?? 'text';
-
-    return {
-      title: this.getStory().entry,
-      label: `${this.currentLabel} [${mediaNote}]`,
-      lines: this.getCurrentText().split('\n'),
-      pageIndex: this.pageIndex,
-      pageCount: this.pages.length,
-      choices,
-      footer: this.bookmarks.includes(this.currentLabel)
-        ? `第 ${this.pageIndex + 1} / ${this.pages.length} 页 · 已加书签`
-        : `第 ${this.pageIndex + 1} / ${this.pages.length} 页`,
-    };
+    this.pageIndex = Math.min(progress.pageIndex, this.pages.length - 1);
   }
 }

@@ -74,6 +74,7 @@ export class ConsoleHost implements IHost {
     this.files = {
       readText: async (path) => this.silent.files.readText(path),
       exists: async () => true,
+      resolve: (baseDir, relative) => `${baseDir}/${relative}`,
     };
   }
 

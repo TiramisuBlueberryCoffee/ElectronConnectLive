@@ -10,6 +10,15 @@ declare module 'node:fs/promises' {
   export function stat(path: string): Promise<{ isFile(): boolean }>;
 }
 
+declare module 'node:path' {
+  export function join(...parts: string[]): string;
+  export function dirname(path: string): string;
+  export function basename(path: string): string;
+  export function resolve(...parts: string[]): string;
+  export function isAbsolute(path: string): boolean;
+  export const sep: string;
+}
+
 declare var console: {
   log(...args: unknown[]): void;
   error(...args: unknown[]): void;

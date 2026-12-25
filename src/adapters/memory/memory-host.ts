@@ -143,6 +143,12 @@ export class MemoryFiles implements IFileSystem {
     return this.files.get(path) ?? '';
   }
 
+  resolve(baseDir: string, relative: string): string {
+    // 内存宿主不碰真实磁盘，内部统一用正斜杠当键。
+    const joined = `${baseDir}/${relative}`.replace(/\/+/g, '/');
+    return joined.replace(/\/$/, '');
+  }
+
   async exists(path: string): Promise<boolean> {
     return this.files.has(path);
   }

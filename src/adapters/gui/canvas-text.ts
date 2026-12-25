@@ -47,7 +47,15 @@ export class TextMeasurer {
   }
 }
 
+// 避头尾规则用到的字符：不允许出现在行首 / 不允许留在行尾。
+const NO_START = '。，、；：！？）》」』】”’…—·%';
+const NO_END = '（《「『【“‘';
+
+// 孤行控制：一段至少要有这么多行落在上一页，否则整段推到下一页。
+const MIN_LINES_PER_PAGE = 2;
+
 /** 把一段正文按“宽度断行 + 高度分页”排成每页若干行。 */
+
 export class CanvasTextRenderer implements ITextRenderer {
   private readonly viewport: Viewport;
 
@@ -66,62 +74,114 @@ export class CanvasTextRenderer implements ITextRenderer {
 
   async paginate(text: string, settings: ReaderSettings): Promise<readonly string[]> {
     this.settings = { ...settings };
-    const lines = this.wrap(text, settings);
+    const blocks = this.wrapBlocks(text, settings);
     const lineHeight = settings.fontSize * settings.lineHeight;
     const available =
       this.viewport.height - LAYOUT_BOX.padTop - LAYOUT_BOX.padBottom - LAYOUT_BOX.choiceReserve;
     const linesPerPage = Math.max(1, Math.floor(available / lineHeight));
 
-    if (lines.length === 0) {
+    if (blocks.length === 0) {
       return [''];
     }
 
     const pages: string[] = [];
-    for (let i = 0; i < lines.length; i += linesPerPage) {
-      pages.push(lines.slice(i, i + linesPerPage).join('\n'));
+    let current: string[] = [];
+
+    for (const block of blocks) {
+      const remaining = linesPerPage - current.length;
+
+      // 页面剩余高度只够 1 行，而这一段不止 1 行：整段推到下一页，避免页尾吊一行。
+      if (current.length > 0 && remaining < Math.min(MIN_LINES_PER_PAGE, block.length)) {
+        pages.push(current.join('\n'));
+        current = [];
+      }
+
+      for (const line of block) {
+        if (current.length === linesPerPage) {
+          pages.push(current.join('\n'));
+          current = [];
+        }
+        current.push(line);
+      }
+
+      if (current.length > 0 && current.length < linesPerPage) {
+        current.push('');
+      }
     }
-    return pages;
+
+    if (current.length > 0) {
+      while (current.length > 0 && current[current.length - 1] === '') {
+        current.pop();
+      }
+      pages.push(current.join('\n'));
+    }
+
+    return pages.length === 0 ? [''] : pages;
   }
 
-  /** 断行：中文按字断，英文尽量在空格处断，超长单词才硬切。 */
+  /** 按段落切行：每个段落一组行，分页时才能做孤行控制。 */
+  wrapBlocks(text: string, settings: ReaderSettings = this.settings): string[][] {
+    return text
+      .split('\n')
+      .filter((paragraph) => paragraph !== '')
+      .map((paragraph) => this.wrapParagraph(paragraph, settings));
+  }
+
+  /** 断行：中文按字断，英文尽量在空格处断，超长单词才硬切，并做避头尾。 */
   wrap(text: string, settings: ReaderSettings = this.settings): string[] {
+    // 空段落保留成空行：分段之间的留白是正文的一部分，不能被过滤掉。
+    return text
+      .split('\n')
+      .map((paragraph) => (paragraph === '' ? [''] : this.wrapParagraph(paragraph, settings)))
+      .flat();
+  }
+
+  private wrapParagraph(paragraph: string, settings: ReaderSettings): string[] {
     this.measurer.setFont(settings);
     const maxWidth = this.viewport.width - LAYOUT_BOX.padX * 2;
     const output: string[] = [];
+    let line = '';
+    let lastSpace = -1;
 
-    for (const paragraph of text.split('\n')) {
-      if (paragraph === '') {
-        output.push('');
-        continue;
-      }
-
-      let line = '';
-      let lastSpace = -1;
-
-      for (const ch of [...paragraph]) {
-        const candidate = line + ch;
-        if (line !== '' && this.measurer.width(candidate) > maxWidth) {
-          if (lastSpace > 0 && /[A-Za-z0-9]/.test(ch)) {
-            output.push(line.slice(0, lastSpace));
-            line = line.slice(lastSpace + 1) + ch;
-          } else {
-            output.push(line);
-            line = ch;
-          }
+    for (const ch of [...paragraph]) {
+      const candidate = line + ch;
+      if (line !== '' && this.measurer.width(candidate) > maxWidth) {
+        // 避头尾：句号引号这类不允许出现在行首的字符，宁可让这一行稍微超一点，
+        // 也不要把标点甩到下一行开头；开引号开括号则一起带到下一行。
+        if (NO_START.includes(ch)) {
+          output.push(line + ch);
+          line = '';
           lastSpace = -1;
           continue;
         }
-        line = candidate;
-        if (ch === ' ') {
-          lastSpace = line.length - 1;
-        }
-      }
 
-      if (line !== '') {
-        output.push(line);
+        const tail = [...line].at(-1) ?? '';
+        if (NO_END.includes(tail)) {
+          output.push([...line].slice(0, -1).join(''));
+          line = tail + ch;
+          lastSpace = -1;
+          continue;
+        }
+
+        if (lastSpace > 0 && /[A-Za-z0-9]/.test(ch)) {
+          output.push(line.slice(0, lastSpace));
+          line = line.slice(lastSpace + 1) + ch;
+        } else {
+          output.push(line);
+          line = ch;
+        }
+        lastSpace = -1;
+        continue;
+      }
+      line = candidate;
+      if (ch === ' ') {
+        lastSpace = line.length - 1;
       }
     }
 
+    if (line !== '') {
+      output.push(line);
+    }
     return output;
   }
 

@@ -68,6 +68,11 @@ export interface IImageDecoder {
 export interface IFileSystem {
   readText(path: string): Promise<string>;
   exists(path: string): Promise<boolean>;
+  /**
+   * 把作品里的相对资源路径解析成宿主可用的路径。
+   * 放在适配器里做，核心就用不到任何平台的分隔符与盘符规则。
+   */
+  resolve(baseDir: string, relative: string): string;
 }
 
 /** 宿主：一套可替换的实现，Node 适配器 / Electron 适配器都实现它。 */

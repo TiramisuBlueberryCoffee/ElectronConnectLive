@@ -156,9 +156,10 @@ export class SdlGuiWindow implements IWindow {
     ctx.textBaseline = 'top';
 
     const lineHeight = this.settings.fontSize * this.settings.lineHeight;
-    const wrapped = this.text.wrap(frame.lines.join('\n'), this.settings);
+    // 阅读器已经按同一套排版分好页、断好行，这里照着画即可，
+    // 不再二次断行——否则分页和绘制会用两套结果，行数对不上。
     let y = LAYOUT_BOX.padTop;
-    for (const line of wrapped) {
+    for (const line of frame.lines) {
       ctx.fillText(line, LAYOUT_BOX.padX, y);
       y += lineHeight;
     }

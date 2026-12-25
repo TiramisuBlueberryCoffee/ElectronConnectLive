@@ -1,0 +1,61 @@
+# ECLive 示例作品：demo_story
+#
+# 整个文件就是 Clife —— 叙事语言只有这一种，标签是 Clife 的语法，不是另一套东西。
+# 一个 label 就是一场，标签名既是这一场的名字，也是 jump / next / choice 的目标。
+# 括号里是这个场景声明的媒体类型集合：引擎只挂载用到的模块，场景切走后释放。
+# 语句靠换行分隔，缩进只为人看着舒服，语法上没有意义。
+
+label start(text, audio):
+  media audio "assets/bgm_night.ogg"
+  say "雨停得很晚。屋檐还在滴水，一滴滴落在铁皮雨棚上，像有人在外面数数。"
+  say "他把台灯拧暗了一格，摊开笔记本。桌上那杯茶已经凉透，杯壁上留着一圈浅浅的痕。"
+  say "窗外是这条街唯一还亮着的一扇窗。对面楼里有人在收衣服，衣架碰撞的声音穿过雨后的空气，很清楚。"
+  say "他写下第一行字：今天，我决定不再等那封信了。"
+  say "写下之后他愣了一下。他原以为这句话会让自己难受，结果只觉得屋子里安静了一点，像有人把音量调低了。"
+  say "笔尖在纸上停了一会儿。他想起来，这封信其实已经写了三遍，每一遍都在同一个地方断掉：写到要说出自己到底想要什么的时候，手就不肯往下走了。"
+  say "楼下有车经过，灯光从窗帘缝里扫过天花板，又退回去。他把笔放平，听着那点声音消失在街的另一头。"
+  say "这间屋子他住了两年，一直没在墙上钉过钉子。他总觉得钉了钉子就算住下了，而住下这件事，他还没想好要不要。"
+  var trust = 0
+  choice "去街尾的旧书店看看" -> bookstore
+  choice "留在屋里把信写完" -> desk
+
+label bookstore(text, image):
+  media image "assets/shop_front.png"
+  say "旧书店的卷帘门只拉起来一半。老板坐在门里的小板凳上，戴着头灯，正在给一本掉了封面的书补胶。"
+  say "他弯腰进去，木板地发出一声长长的响。老板没抬头，只说：随便看，别把书立着放回去。"
+  say "靠墙那排是旧信集。他抽出一本，纸已经发黄，边角卷起，里面夹着一张没寄出去的明信片。"
+  say "他把它抽出来，又放回去。他没有买，也没有问价。"
+  trust = trust + 1
+  next street
+
+label desk(text):
+  say "他坐回桌前，把笔帽拧开，又拧上。"
+  say "信写到第三行就写不下去了。他把纸对折，再对折，塞进抽屉最底层，压在一叠旧车票下面。"
+  say "抽屉推回去的时候卡了一下，他用力一推，木头发出一声闷响。"
+  trust = trust + 0
+  next street
+
+label street(text, audio):
+  media audio "assets/rain_light.ogg"
+  say "街上没有人。雨后路灯的光落在湿的地面上，一圈一圈，像被谁踩散的墨水。"
+  say "他站在路口，忽然不太确定自己要去哪里。这种事以前很少发生。"
+  next room
+
+label room(text, image):
+  media image "assets/room_lamp.png"
+  say "回到屋里，台灯还亮着，位置和走之前一模一样。"
+  if trust >= 1
+    say "他坐下来，把那张从旧书店带回来的明信片样式在脑子里描了一遍，然后写下第一句真正想说的话。"
+    jump ending_good
+  else
+    say "他坐下来，把灯再拧亮一格，然后什么也没写。"
+    jump ending_plain
+  end
+
+label ending_good(text):
+  say "那封信后来寄出去了。没有回音，但他并不觉得这件事没有结果。"
+  say "—— demo_story 完 ——"
+
+label ending_plain(text):
+  say "灯亮到很晚。桌上什么也没留下，除了一个凉透的杯子。"
+  say "—— demo_story 完 ——"

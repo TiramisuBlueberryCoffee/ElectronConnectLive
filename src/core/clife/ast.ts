@@ -1,5 +1,10 @@
 // Clife 的语法树与字节码定义。
-// Clife 只为文字小说服务：变量、加减、比较、逻辑、条件、跳转、标记。
+//
+// Clife 是 ECLive 唯一的叙事语言：标签（label）、媒体声明（media）、正文（say）、
+// 选项（choice）、顺序续接（next）、跳转（jump）、变量与条件，全部是 Clife 语法的一部分。
+// 不再存在“另一套标签语言”。
+
+import type { MediaType } from '../types.ts';
 
 export type TokenType =
   | 'number'
@@ -16,12 +21,20 @@ export type TokenType =
   | 'assign'
   | 'lparen'
   | 'rparen'
+  | 'comma'
+  | 'colon'
+  | 'arrow'
   | 'and'
   | 'or'
   | 'not'
+  | 'kw-label'
+  | 'kw-end'
+  | 'kw-say'
+  | 'kw-media'
+  | 'kw-choice'
+  | 'kw-next'
   | 'kw-if'
   | 'kw-else'
-  | 'kw-end'
   | 'kw-jump'
   | 'kw-var'
   | 'kw-mark'
@@ -50,6 +63,10 @@ export type Expr =
   | { readonly kind: 'not'; readonly value: Expr };
 
 export type Stmt =
+  | { readonly kind: 'say'; readonly text: string; readonly line: number }
+  | { readonly kind: 'media'; readonly mediaType: MediaType; readonly path: string; readonly line: number }
+  | { readonly kind: 'choice'; readonly text: string; readonly target: string; readonly line: number }
+  | { readonly kind: 'next'; readonly target: string; readonly line: number }
   | { readonly kind: 'declare'; readonly name: string; readonly value: Expr; readonly line: number }
   | { readonly kind: 'assign'; readonly name: string; readonly value: Expr; readonly line: number }
   | { readonly kind: 'jump'; readonly target: string; readonly line: number }
@@ -63,7 +80,20 @@ export type Stmt =
       readonly line: number;
     };
 
-/** 栈式字节码。jump 用指令下标，标签跳转单独一条。 */
+/** 一个标签：名字 + 媒体类型集合 + 标签体。 */
+export type LabelDecl = {
+  readonly name: string;
+  readonly media: readonly MediaType[];
+  readonly body: readonly Stmt[];
+  readonly line: number;
+};
+
+/** 一整部作品 = 一组标签。 */
+export type Program = {
+  readonly labels: readonly LabelDecl[];
+};
+
+/** 栈式字节码。if/else 的跳转在编译期回填成指令下标。 */
 export type Op =
   | { readonly op: 'push'; readonly value: number }
   | { readonly op: 'pushs'; readonly value: string }
@@ -83,7 +113,18 @@ export type Op =
   | { readonly op: 'or' }
   | { readonly op: 'jmp'; readonly target: number }
   | { readonly op: 'jz'; readonly target: number }
+  | { readonly op: 'say'; readonly text: string }
+  | { readonly op: 'media'; readonly mediaType: MediaType; readonly path: string }
+  | { readonly op: 'choicereg'; readonly text: string; readonly target: string }
+  | { readonly op: 'nextreg'; readonly target: string }
   | { readonly op: 'mark'; readonly name: string }
   | { readonly op: 'unmark'; readonly name: string }
   | { readonly op: 'jumplabel'; readonly label: string }
   | { readonly op: 'halt' };
+
+/** 编译结果：每个标签一段字节码，加一张媒体类型表。 */
+export type CompiledProgram = {
+  readonly order: readonly string[];
+  readonly labels: ReadonlyMap<string, readonly Op[]>;
+  readonly media: ReadonlyMap<string, readonly MediaType[]>;
+};
