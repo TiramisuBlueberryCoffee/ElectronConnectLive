@@ -1,0 +1,15 @@
+{
+  "name": "eclive",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ECLive — 面向文字小说的现代阅读器体验引擎（第一阶段：无 Electron）",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node src/tests/run.ts",
+    "start": "node src/main.ts"
+  }
+}
